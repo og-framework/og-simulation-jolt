@@ -3,7 +3,8 @@
 
 `JoltTickWorldHost` is the Jolt half of a tick-driver host: it owns the physics worlds a simulation steps,
 emplaces the session's three adapters over the step world, binds characters into fixed body slots, keeps a
-game-thread copy of the step world for queries (the shadow world), and logs the contacts each step touched.
+game-thread copy of the step world for queries (the shadow world), streams batches of static geometry in and
+out (§16), and logs the contacts each step touched.
 It is engine-free and game-agnostic: the game supplies the simulatable type and the owner keys, the engine
 supplies a clock, a frame number, a log sink and a lock. The sources hold the licence, the docs pointers,
 the code, the `static_assert` and `OG_CHECK` messages, the log strings and five guard tags; everything that
@@ -331,11 +332,13 @@ per frame from the newest state the step saved. `Inline` and `FreeRunning` hosts
 | `[SimHost.Shadow] HASH` | Warning | after a restore, once per window, diagnostics on |
 | `[SimHost.Shadow] role=Client` | Log | every 600 restore frames, diagnostics on |
 | `[Verbose][SimHost.Contacts]` | Verbose | `afterRunTick_Step`, counter installed |
+| `[SimHost.Stream] reserved` | Warning | `build`, streamed slots configured (§16.6) |
+| `[SimHost.Stream] slot=` | Warning | `applyStreamedStatics_Step`, one per change (§16.6) |
 
-- Every format string is the old code's, byte for byte; a line is formatted only when the engine has its
-  level enabled.
-- The game-thread lines share one buffer and the step thread's contact lines use two others, so the two
-  threads never write one buffer. Each is reserved at construction (`kReservedLineChars`,
+- Every format string but the two `[SimHost.Stream]` lines is the old code's, byte for byte; a line is formatted only
+  when the engine has its level enabled.
+- The game-thread lines share one buffer, the step thread's contact lines use two others and its stream lines a fourth,
+  so the two threads never write one buffer. Each is reserved at construction (`kReservedLineChars`,
   `kReservedContactIdsChars`) and formatted with og-simulation's `formatHostLine`, which never truncates and
   grows a buffer only for a line longer than its capacity.
 
@@ -436,4 +439,130 @@ and the contact recorder and its lines. Its static import split moved here as `s
 `checkf` became an `OG_CHECK` without printf arguments, and each message names the check it replaced. The
 slot table had already moved to og-simulation's `TickSlotTable`. Prohibitions that guarded the moved code
 there are now this file's G-01 to G-05 (the guards doc names each predecessor). The `FreeRunning` build (§14)
-was added by og-input-latency task P11-7.
+was added by og-input-latency task P11-7. Streamed statics (§16) were added by og-brawler-bevy task 9.
+
+## §16 Streamed statics (added 2026-12-01)
+
+A host can load and evict batches of static geometry while it steps: terrain chunks and props, each a
+`StaticWorldDescription` in a **slot**. The queue, the order, the refusals and the slot bookkeeping are og-tickdriver's
+`StreamedStaticSlots` (`StreamedStaticSlots-rationale.md`); this host adds the configuration, the two doors, the apply
+point, the shadow world's mirror, the line, and Jolt's three backend members.
+
+### §16.1 The configuration
+
+`JoltTickWorldHostConfig::streamed` is a `StreamedStaticConfig`: `slots`, `bodiesPerSlot`, `layerKeys`.
+- **`slots = 0`, the default, changes nothing.** No layer key is added, `maxBodies` keeps its default, nothing is
+  reserved and no `[SimHost.Stream]` line is printed, so the body count and every body id equal a host's without the
+  field (`JoltStreamedStatics.Default.NoStreamedSlotsReserveNothingAndKeepTodaysBodyIds`).
+- **`slots > 0`:**
+  - `addStreamedStatics` adds each layer key as a static-class key to the step world's configuration, because the layer
+    table is fixed when the world is built;
+  - it raises `maxBodies` to at least `1 + slot bodies + start-static shapes + slots · bodiesPerSlot`. A start shape makes
+    at most one body, so that is an upper bound;
+  - after the start statics are built, `JoltWorld::reserveStaticBodyIds(slots · bodiesPerSlot)` reserves the run of ids
+    that follows them. The shadow world, built from the same configuration by the same calls, reserves the same run; an
+    `OG_CHECK` compares the first ids.
+- **An `OG_CHECK`** refuses `slots > 0` with `bodiesPerSlot = 0`.
+
+The start statics are identical on every peer, so the first reserved id is too, and so is every slot's run
+(`StreamedStaticSlots-rationale.md` §3).
+
+### §16.2 The doors
+
+- `queueStreamedBatch(slot, batch, physicsOnlyShapes = {})` queues a load. `physicsOnlyShapes` has the meaning of the
+  start statics' flags; a batch with any flag set is refused (`StreamedStaticSlots-rationale.md` §8).
+- `queueStreamedRemove(slot)` queues an evict.
+
+Both are the owner thread's (an `OG_CHECK`): the frame thread of an `Inline` or `FrameBounded` host, the runner of a
+`FreeRunning` one. Each builds the change and pushes it with og-tickdriver's `StreamedStaticSlots::queueChange` on the
+64-change queue; an `OG_CHECK` fires if no step has drained a full queue.
+
+### §16.3 The apply, per run mode
+
+`applyStreamedStatics_Step()` is called by `TickDriverStepHooks::beforeTick` on every role, once per `runTick`, before the
+step driver's resimulation check. It reads the queue's size and returns when nothing is queued: Unreal's sessions use this
+host, so that read is a per-step cost with nothing queued. Otherwise an `OG_CHECK` requires a step scope on this thread, and
+it calls og-tickdriver's `StreamedStaticSlots::applyQueued` over the step world, which applies the changes in queue order;
+the host logs one line per result (§16.6) and, with a shadow world, hands each change and its outcome to the mirror
+(§16.5).
+
+| run mode | role | thread | when |
+|---|---|---|---|
+| `FreeRunning` | authority | the runner | at the start of each step the runner runs |
+| `FrameBounded` | client | the step worker | at the start of each step of a dispatched batch |
+| `Inline` | authority, or a client stepping inline | the frame thread | between steps: at the start of the next step |
+
+In every mode the driver holds `lockForStep()` for the whole `runTick`, so the change is applied under the world lock. A
+change queued between two steps is in the world for the second; one queued while a worker batch runs is applied by the
+next step the worker runs.
+
+### §16.4 Jolt's part
+
+`joltTickWorldHost::StreamedBackend` models og-tickdriver's `StreamedStaticBackend` over one world:
+- **create with ids:** `buildStreamedBatch` builds the batch with a fresh `JoltStaticWorldBuilder` whose
+  `reservedBodyIds` is the slot's run (`JoltStaticWorldBuilder-rationale.md` §13). The builder plans every body first, so
+  a batch that needs more bodies than the run creates none;
+- **destroy:** `JoltWorld::destroyReservedStaticBodies`;
+- **the held-contact query:** `JoltWorld::heldStateHasContactWith`, whether a state the world's ring still holds saved a
+  contact pair with one of the bodies (`JoltWorld-rationale.md` §16). A world with no ring (an authority, the shadow world)
+  holds none.
+
+### §16.5 The shadow world's mirror
+
+A `FrameBounded` client has a shadow world (§11). It follows the step world: `applyQueued` pushes each change the step
+applied, with its outcome, on a follow queue (step worker → frame thread), and `restore_GameThread` drains it first thing
+each frame through `followStreamed_GameThread` (an `OG_CHECK` requires the owner thread), with a second
+`StreamedStaticSlots` and its own `StreamedBackend`. A refused change is counted and not applied; an applied one is applied
+to the shadow world and decides as the step did (`StreamedStaticSlots-rationale.md` §6). So the shadow world never removes a
+batch the step kept, also when a held-contact refusal's check is compiled out. The shadow world reserved the same run, so a
+followed body has the step world's id, and a query that hits it reports the same static key (a static hit's key is its body
+index). The step's table counts and logs, the mirror only counts.
+
+From the step's apply to the next frame's restore, the step world holds a change the shadow world does not yet hold. Only
+visualization queries read the shadow world, and the shadow restore checks only the slot bodies (§11), so for at most that
+frame a visualization query may miss a just-loaded batch or still hit a just-evicted one.
+
+### §16.6 The line
+
+One line per change, from the step, at Warning, into its own buffer:
+
+```
+[SimHost.Stream] slot=%u key=0x%016llx op=%s tick=%u bodies=%u
+[SimHost.Stream] slot=%u key=0x%016llx op=refused tick=%u bodies=%u reason=%s
+```
+
+- `op` is `add`, `remove` or `refused`; `reason` is the outcome's name (`slotOutOfRange`, `slotOccupied`, `slotEmpty`,
+  `physicsOnly`, `undeclaredLayer`, `tooManyBodies`, `heldContact`).
+- `key` is the batch's `staticWorldChecksum`: for a load, the queued batch's; for an evict, the evicted batch's; 0 for a
+  refused evict of an empty or unknown slot.
+- `tick` is the integrated tick source's current tick when one is bound (`bindIntegratedTickSource`), else 0. The change
+  is in the world from the next tick on.
+- `bodies` is the number created or destroyed; for `tooManyBodies`, the number the batch needed.
+
+At build, a host with `slots > 0` prints one more line after `[SimHost.World]`:
+`[SimHost.Stream] reserved slots=%u bodiesPerSlot=%u firstBody=%u layerKeys=%u maxBodies=%u`.
+
+### §16.7 How a session host reaches the doors
+
+The world host is owned by the session host, which builds a `SimulationTickBackend` over it by reference; the backend's
+`SimulationTickDriver` holds a pointer to it and runs the apply through its step hooks (§16.3). Neither the backend nor a
+session host forwards the two doors today. A session host that streams adds those forwards and calls them on the owner
+thread: its frame thread, or for a `FreeRunning` authority its runner, where its acquires and binds already run.
+
+### §16.8 Tests
+
+og-simulation-tests' `Jolt/JoltStreamedStaticsTest.cpp` (`[JoltTickWorldHost]`) drives a one-capsule simulatable over a
+box floor and two 65-sample height-field chunks with this host's doors, stepping as the driver does (the apply, then the
+world step and the ring save, under `lockForStep` and a step scope). Rule R's control, its candidates and its poisons are
+in `StreamedStaticSlots-rationale.md` §9. Also:
+- the reserved run follows the start statics, and a slot's ids are the same whichever order the batches arrive in;
+- each refusal: one body too many, an undeclared layer key, a physics-only shape; refused batches create no body;
+- the step world holds a batch, and loses it, at its next apply, and the shadow world at the next `restore_GameThread`; the
+  two tables' counts are equal;
+- a remove and then an add to one slot in one drain apply in queue order;
+- with checks compiled out (the standalone Release build only), a refused removal leaves the shadow world agreeing with the
+  step, and a later add to that slot is refused by both;
+- `TickDriverStepHooks::beforeTick` applies the queue on both roles;
+- the lines, against goldens;
+- a hidden death case (`[.][OGSimDeath]`) for the held-contact check, and a hidden survey (`[.][JoltStreamedStaticsSurvey]`)
+  that prints the first differing tick of each candidate and poison.

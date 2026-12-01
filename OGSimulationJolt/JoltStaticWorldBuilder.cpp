@@ -18,6 +18,7 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
@@ -31,11 +32,29 @@
 
 namespace
 {
-	static_assert(kStaticShapeTypeCount == 5,
+	static_assert(kStaticShapeTypeCount == 6,
 		"JoltStaticWorldBuilder: StaticShape gained or lost an alternative; give it a Jolt shape in ElementShapeBuilder and a name in the build summary line");
 
 	constexpr float kRigidScaleTolerance = 1e-4f;
 	constexpr uint32_t kMaxPerElementWarnings = 16;
+	constexpr uint32_t kHeightFieldBitsPerSample = 16;
+	constexpr uint32_t kHeightFieldSmallestBlock = 2;
+	constexpr uint32_t kHeightFieldLargestBlock = 8;
+
+	static_assert(kHeightFieldBitsPerSample <= JPH::HeightFieldShapeConstants::cMaxBitsPerSample,
+		"JoltStaticWorldBuilder: Jolt stores at most cMaxBitsPerSample bits per height sample");
+
+	uint32_t heightFieldBlockSize(uint32_t samplesPerSide)
+	{
+		for (uint32_t block = kHeightFieldLargestBlock; block >= kHeightFieldSmallestBlock; --block)
+		{
+			if (samplesPerSide % block == 0 && samplesPerSide / block >= 2)
+			{
+				return block;
+			}
+		}
+		return kHeightFieldSmallestBlock;
+	}
 
 	class ContentHash
 	{
@@ -96,6 +115,26 @@ namespace
 			for (const uint32_t index : mesh.indices)
 			{
 				sink.u32(index);
+			}
+		}
+		void operator()(const StaticHeightField& field) const
+		{
+			sink.u32(field.samplesPerSide);
+			sink.f32(field.spacing);
+			sink.u32(static_cast<uint32_t>(field.heights.size()));
+			for (const float height : field.heights)
+			{
+				sink.f32(height);
+			}
+			sink.u32(static_cast<uint32_t>(field.holes.size()));
+			for (const uint8_t hole : field.holes)
+			{
+				sink.u32(hole);
+			}
+			sink.u32(static_cast<uint32_t>(field.surfaceTags.size()));
+			for (const uint8_t tag : field.surfaceTags)
+			{
+				sink.u32(tag);
 			}
 		}
 	};
@@ -167,9 +206,60 @@ namespace
 		return placement;
 	}
 
+	bool isTranslationOnly(const Placement& placement)
+	{
+		return placement.rigid && placement.rotation.IsClose(JPH::Quat::sIdentity(), kRigidScaleTolerance * kRigidScaleTolerance);
+	}
+
+	const char* heightFieldProblem(const StaticHeightField& field, const Placement& placement)
+	{
+		if (!isTranslationOnly(placement))
+		{
+			return "StaticHeightField: localToWorld must be a translation only (no rotation and no scale)";
+		}
+		const size_t samples = size_t(field.samplesPerSide) * size_t(field.samplesPerSide);
+		if (field.samplesPerSide < 2)
+		{
+			return "StaticHeightField: samplesPerSide is less than 2";
+		}
+		if (!(field.spacing > 0.f) || !std::isfinite(field.spacing))
+		{
+			return "StaticHeightField: spacing is not a positive finite number";
+		}
+		if (field.heights.size() != samples)
+		{
+			return "StaticHeightField: heights does not hold samplesPerSide * samplesPerSide samples";
+		}
+		if (!field.holes.empty() && field.holes.size() != samples)
+		{
+			return "StaticHeightField: holes is neither empty nor one per sample";
+		}
+		const size_t quads = size_t(field.samplesPerSide - 1) * size_t(field.samplesPerSide - 1);
+		if (!field.surfaceTags.empty() && field.surfaceTags.size() != quads)
+		{
+			return "StaticHeightField: surfaceTags is neither empty nor one per quad";
+		}
+		for (const float height : field.heights)
+		{
+			if (!std::isfinite(height) || height == JPH::HeightFieldShapeConstants::cNoCollisionValue)
+			{
+				return "StaticHeightField: heights holds a non-finite sample or Jolt's no-collision value";
+			}
+		}
+		for (const uint8_t hole : field.holes)
+		{
+			if (hole > 1)
+			{
+				return "StaticHeightField: holes holds a value other than 0 or 1";
+			}
+		}
+		return nullptr;
+	}
+
 	struct ElementShapeBuilder
 	{
 		const JoltStaticWorldBuilderOptions& options;
+		const Placement* placement = nullptr;
 
 		float convexRadiusForMinExtent(float minFullExtent) const
 		{
@@ -261,7 +351,50 @@ namespace
 			}
 			return JPH::MeshShapeSettings(std::move(vertices), std::move(triangles)).Create();
 		}
+
+		JPH::Shape::ShapeResult operator()(const StaticHeightField& field) const
+		{
+			if (const char* problem = heightFieldProblem(field, *placement))
+			{
+				JPH::Shape::ShapeResult result;
+				result.SetError(problem);
+				return result;
+			}
+			JPH::HeightFieldShapeSettings settings;
+			settings.mOffset = placement->positionMetres;
+			settings.mScale = JPH::Vec3(field.spacing, 1.f, field.spacing);
+			settings.mSampleCount = field.samplesPerSide;
+			settings.mBlockSize = heightFieldBlockSize(field.samplesPerSide);
+			settings.mBitsPerSample = kHeightFieldBitsPerSample;
+			settings.mHeightSamples.assign(field.heights.begin(), field.heights.end());
+			for (size_t sample = 0; sample < field.holes.size(); ++sample)
+			{
+				if (field.holes[sample] != 0)
+				{
+					settings.mHeightSamples[sample] = JPH::HeightFieldShapeConstants::cNoCollisionValue;
+				}
+			}
+			return settings.Create();
+		}
 	};
+
+	uint32_t samplesOutside(const StaticHeightField& field, float offsetMetres, const JoltHeightBounds& bounds)
+	{
+		uint32_t outside = 0;
+		for (size_t sample = 0; sample < field.heights.size(); ++sample)
+		{
+			if (!field.holes.empty() && field.holes[sample] != 0)
+			{
+				continue;
+			}
+			const double height = double(offsetMetres) + double(field.heights[sample]);
+			if (height < double(bounds.minimum) || height > double(bounds.maximum))
+			{
+				++outside;
+			}
+		}
+		return outside;
+	}
 
 	struct SortedElement
 	{
@@ -286,6 +419,13 @@ namespace
 		uint64_t stableKey = 0;
 		JPH::RefConst<JPH::Shape> shape;
 		Placement placement;
+	};
+
+	struct PlannedBody
+	{
+		JPH::RefConst<JPH::Shape> shape;
+		JPH::ObjectLayer layer = 0;
+		JoltStaticSurface surface;
 	};
 
 	double steadySeconds()
@@ -377,17 +517,10 @@ StaticWorldBuildReport JoltStaticWorldBuilder::build(const StaticWorldDescriptio
 		log(line);
 	};
 
-	std::vector<JPH::BodyID> created;
-	const auto createBody = [this, &created](const JPH::Shape* shape, JPH::ObjectLayer layer, const JoltStaticSurface& surface)
+	std::vector<PlannedBody> planned;
+	const auto createBody = [&planned](const JPH::Shape* shape, JPH::ObjectLayer layer, const JoltStaticSurface& surface)
 	{
-		JPH::BodyCreationSettings settings(shape, JPH::RVec3::sZero(), JPH::Quat::sIdentity(), JPH::EMotionType::Static, layer);
-		settings.mFriction = surface.friction;
-		settings.mRestitution = surface.restitution;
-		const JPH::BodyID id = m_world.createStaticBody(settings);
-		if (!id.IsInvalid())
-		{
-			created.push_back(id);
-		}
+		planned.push_back(PlannedBody{ shape, layer, surface });
 	};
 	const auto compoundOf = [](const PreparedElement* first, size_t count)
 	{
@@ -424,6 +557,7 @@ StaticWorldBuildReport JoltStaticWorldBuilder::build(const StaticWorldDescriptio
 		}
 
 		std::vector<PreparedElement> prepared;
+		std::vector<PreparedElement> heightFields;
 		prepared.reserve(groupEnd - groupBegin);
 		for (size_t index = groupBegin; index < groupEnd; ++index)
 		{
@@ -437,6 +571,7 @@ StaticWorldBuildReport JoltStaticWorldBuilder::build(const StaticWorldDescriptio
 				warnElement("skipped an element", descriptor.stableKey, "localToWorld has a zero or non-finite axis");
 				continue;
 			}
+			shapeBuilder.placement = &element.placement;
 			JPH::Shape::ShapeResult shape = std::visit(shapeBuilder, descriptor.shape);
 			if (shape.IsValid() && !element.placement.rigid)
 			{
@@ -457,6 +592,27 @@ StaticWorldBuildReport JoltStaticWorldBuilder::build(const StaticWorldDescriptio
 			element.shape = shape.Get();
 			++report.shapeCountByType[descriptor.shape.index()];
 			++m_stats.shapesBuilt;
+			if (const StaticHeightField* field = std::get_if<StaticHeightField>(&descriptor.shape))
+			{
+				if (field->samplesPerSide % heightFieldBlockSize(field->samplesPerSide) != 0)
+				{
+					++m_stats.paddedHeightFields;
+				}
+				if (m_options.heightFieldBounds.has_value())
+				{
+					const uint32_t outside = samplesOutside(*field, element.placement.positionMetres.GetY(), *m_options.heightFieldBounds);
+					if (outside > 0)
+					{
+						m_stats.heightFieldSamplesOutsideBounds += outside;
+						char detail[160];
+						std::snprintf(detail, sizeof(detail), "%u of %u height samples lie outside the configured height bounds [%.3f, %.3f] m",
+							outside, static_cast<unsigned>(field->heights.size()), m_options.heightFieldBounds->minimum, m_options.heightFieldBounds->maximum);
+						warnElement("a height field leaves its bounds", descriptor.stableKey, detail);
+					}
+				}
+				heightFields.push_back(std::move(element));
+				continue;
+			}
 			prepared.push_back(std::move(element));
 		}
 
@@ -487,7 +643,47 @@ StaticWorldBuildReport JoltStaticWorldBuilder::build(const StaticWorldDescriptio
 				}
 			}
 		}
+		for (const PreparedElement& field : heightFields)
+		{
+			createBody(field.shape.GetPtr(), *layer, sorted[groupBegin].surface);
+		}
 		groupBegin = groupEnd;
+	}
+
+	m_stats.bodiesNeeded = static_cast<uint32_t>(planned.size());
+	m_stats.refusedForReservedIds = m_options.reservedBodyIds.has_value() && planned.size() > m_options.reservedBodyIds->count;
+	if (m_stats.refusedForReservedIds)
+	{
+		char line[224];
+		std::snprintf(line, sizeof(line),
+			"[Warning] JoltStaticWorldBuilder: the batch needs %u static bodies, more than its %u reserved body ids; no body was created",
+			m_stats.bodiesNeeded, m_options.reservedBodyIds->count);
+		log(line);
+		planned.clear();
+	}
+
+	std::vector<JPH::BodyID> created;
+	created.reserve(planned.size());
+	for (size_t index = 0; index < planned.size(); ++index)
+	{
+		const PlannedBody& body = planned[index];
+		JPH::BodyCreationSettings settings(body.shape.GetPtr(), JPH::RVec3::sZero(), JPH::Quat::sIdentity(), JPH::EMotionType::Static, body.layer);
+		settings.mFriction = body.surface.friction;
+		settings.mRestitution = body.surface.restitution;
+		if (m_options.reservedBodyIds.has_value())
+		{
+			const JPH::BodyID id(m_options.reservedBodyIds->firstIndex + static_cast<uint32_t>(index));
+			if (m_world.createReservedStaticBody(id, settings))
+			{
+				created.push_back(id);
+			}
+			continue;
+		}
+		const JPH::BodyID id = m_world.createStaticBody(settings);
+		if (!id.IsInvalid())
+		{
+			created.push_back(id);
+		}
 	}
 
 	m_stats.bodies = created;
@@ -497,16 +693,25 @@ StaticWorldBuildReport JoltStaticWorldBuilder::build(const StaticWorldDescriptio
 		JPH::BodyInterface::AddState addState = bodyInterface.AddBodiesPrepare(created.data(), static_cast<int>(created.size()));
 		bodyInterface.AddBodiesFinalize(created.data(), static_cast<int>(created.size()), addState, JPH::EActivation::DontActivate);
 	}
-	m_world.physics().OptimizeBroadPhase();
+	if (!m_options.reservedBodyIds.has_value())
+	{
+		m_world.physics().OptimizeBroadPhase();
+	}
 
 	report.buildSeconds = steadySeconds() - startSeconds;
 
-	char summary[400];
+	char heightFieldCount[32] = "";
+	// ⛔G-03  docs/JoltStaticWorldBuilder-guards.md
+	if (report.countOf<StaticHeightField>() > 0)
+	{
+		std::snprintf(heightFieldCount, sizeof(heightFieldCount), " heightfield=%u", report.countOf<StaticHeightField>());
+	}
+	char summary[440];
 	std::snprintf(summary, sizeof(summary),
-		"JoltStaticWorldBuilder: built %u of %u shapes (box=%u sphere=%u capsule=%u convex=%u trimesh=%u) into %u static bodies (%u groups, %u chunks, %u split) in %.4f s; skipped invalid=%u noLayer=%u; zeroSurface=%u duplicateKeys=%u approximatedScale=%u",
+		"JoltStaticWorldBuilder: built %u of %u shapes (box=%u sphere=%u capsule=%u convex=%u trimesh=%u%s) into %u static bodies (%u groups, %u chunks, %u split) in %.4f s; skipped invalid=%u noLayer=%u; zeroSurface=%u duplicateKeys=%u approximatedScale=%u",
 		m_stats.shapesBuilt, static_cast<unsigned>(description.shapes.size()),
 		report.countOf<StaticBox>(), report.countOf<StaticSphere>(), report.countOf<StaticCapsule>(), report.countOf<StaticConvexHull>(),
-		report.countOf<StaticTriangleMesh>(), static_cast<unsigned>(m_stats.bodies.size()), m_stats.groups, m_stats.chunks,
+		report.countOf<StaticTriangleMesh>(), heightFieldCount, static_cast<unsigned>(m_stats.bodies.size()), m_stats.groups, m_stats.chunks,
 		m_stats.chunksSplitIntoSingles, report.buildSeconds, m_stats.skippedInvalidShape, m_stats.skippedNoLayer, m_stats.zeroSurfaceElements,
 		m_stats.duplicateStableKeys, m_stats.approximatedScales);
 	log(summary);

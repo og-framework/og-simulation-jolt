@@ -22,12 +22,26 @@ struct JoltStaticSurface
 
 inline constexpr JoltStaticSurface kUnrealDefaultPhysicalMaterialSurface{ 0.7f, 0.3f };
 
+struct JoltHeightBounds
+{
+	float minimum = 0.f;
+	float maximum = 0.f;
+};
+
+struct JoltReservedBodyIds
+{
+	uint32_t firstIndex = 0;
+	uint32_t count = 0;
+};
+
 struct JoltStaticWorldBuilderOptions
 {
 	uint32_t maxShapesPerChunk = 256;
 	float convexRadiusFractionOfMinExtent = 0.05f;
 	float maxConvexRadius = 0.1f;
 	std::optional<JoltStaticSurface> surfaceForZeroFrictionAndRestitution = kUnrealDefaultPhysicalMaterialSurface;
+	std::optional<JoltHeightBounds> heightFieldBounds;
+	std::optional<JoltReservedBodyIds> reservedBodyIds;
 };
 
 struct JoltStaticBuildStats
@@ -41,6 +55,10 @@ struct JoltStaticBuildStats
 	uint32_t zeroSurfaceElements = 0;
 	uint32_t duplicateStableKeys = 0;
 	uint32_t approximatedScales = 0;
+	uint32_t paddedHeightFields = 0;
+	uint32_t heightFieldSamplesOutsideBounds = 0;
+	uint32_t bodiesNeeded = 0;
+	bool refusedForReservedIds = false;
 	std::vector<JPH::BodyID> bodies;
 };
 

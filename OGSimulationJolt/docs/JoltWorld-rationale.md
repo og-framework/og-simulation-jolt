@@ -77,7 +77,7 @@ world.
 - **Ids.** `JoltWorld::slotBodyId(slot, templateIndex)` = 1 + slot × bodies-per-slot + template index.
   Index 0 is never used, so no body id (the seam's `BodyId` is Jolt's index-and-sequence value, and the
   sequence is 0 for an explicit id) is ever 0. Static bodies get the next explicit ids through
-  `createStaticBody`; a body created with Jolt's automatic ids could pick up the free index 0, so all
+  `createStaticBody`, and streamed statics a reserved run of them (§16); a body created with Jolt's automatic ids could pick up the free index 0, so all
   bodies are created through the world (`JoltWorld.BodyIdsAreNeverZero` checks every body).
 - **Shape.** The template's single shape (`ShapeDescriptor`; multi-shape slot bodies fail an
   `OG_CHECK`) is built in metres, unconverted: sphere, box (convex radius capped by the smallest half
@@ -361,6 +361,8 @@ counter through the observer and checks it ran once per step (240 of 240).
   - the physics state, and the configuration that rolls back with it: `applyBodySlotOccupancy`,
     `appliedBodySlotOccupancy`, both `shapeEnables`, `createStaticBody`, `liveStateHash`, `physicsStepCount`,
     `contactOverflowCount`;
+  - the reserved static ids (§16): `reserveStaticBodyIds`, `createReservedStaticBody`, `destroyReservedStaticBodies`,
+    `heldStateHasContactWith`;
   - the handles into Jolt: both `physics`, both `bodies`, and `query`.
 
   Private members carry no check. Each is reached only from a checked member, or from the constructor or
@@ -376,6 +378,7 @@ counter through the observer and checks it ran once per step (240 of 240).
   - `simulatableSlots`, `bodiesPerSlot`, `slotBodyId` and `templateLayer` read build-time layout: the slot
     count, the template and the id formula are fixed by the constructor.
   - `layers`: the constructor builds the layer table, and the world hands it out only as const.
+  - `reservedStaticFirst` and `reservedStaticCount` read the run that the world's one reservation fixed at build (§16).
   - `callerMayAccess` itself reads only the check stored at construction.
 - **A handle is checked when it is taken.** `physics`, `bodies` and `query` return references into Jolt.
   The check covers taking the reference, not a later use of a reference kept from an allowed call.
@@ -397,3 +400,36 @@ counter through the observer and checks it ran once per step (240 of 240).
   thread-local flag. With the flag false, the world refuses. With it true, a body adapter set and get, the
   reader's reads, a step and a save succeed, and another thread is still refused.
 - The hidden `[.][JoltWorldAccessCheckFires]`: with the flag false, `setBodyTransform` fails its `OG_CHECK`.
+
+## §16 Reserved static ids, for streamed statics (added 2026-12-01)
+
+A world host that streams static batches (`JoltTickWorldHost-rationale.md` §16) needs static bodies that come and go under
+ids every peer agrees on. The world gives it four members, and does nothing with them unless they are called.
+
+- **`reserveStaticBodyIds(count)`** reserves the run of `count` static ids that follows the start statics, once. It
+  returns the run's first id and moves the next `createStaticBody` id past the run. An `OG_CHECK` refuses a second
+  reservation, an empty one, and a run that ends beyond `JoltWorldConfig::maxBodies`.
+- **`createReservedStaticBody(id, settings)`** creates a static body under an id in the run (`OG_CHECK`s: the id is in the
+  run, the settings are static, the layer is a static-class layer of this world). It does not add the body to the broad
+  phase; the static builder adds a batch's bodies in one call. The id is explicit, with sequence number 0, so a body
+  destroyed and created again under the same id has the same `BodyID` value. That is what Jolt's automatic ids (§3) do
+  not give.
+- **`destroyReservedStaticBodies(firstIndex, count)`** removes from the broad phase those bodies of the run that are in it,
+  and destroys every one that exists; an id with no body is skipped.
+- **`heldStateHasContactWith(firstIndex, count)`** answers whether a state the ring still holds saved a contact with one of
+  those bodies.
+
+**The held-contact record.** With a reserved run, the save filter (§5) also records each reserved body index that appears
+in a saved contact pair. Jolt asks the filter about every cached body pair and every CCD manifold, so every saved contact
+is seen.
+- `saveTick` stores the record with the ring slot and the tick it saved.
+- `saveScratch` keeps a copy, which `commitScratch` stores with the ring slot it commits into.
+- `heldStateHasContactWith` scans the records whose ring slot still holds their tick.
+
+A world with no ring (an authority, a shadow world) holds no state, so it answers false. A world without a reservation
+records nothing: the filter is built without a record, and the save writes exactly what it wrote before.
+
+**Restores across a change.** The restore validates only the non-static bodies (§6), so a held state stays restorable when
+statics are added or removed after it was saved. A held state with a contact against a removed body would restore that
+contact; og-tickdriver's `StreamedStaticSlots` asks `heldStateHasContactWith` before every removal and refuses one that
+would leave such a state held.

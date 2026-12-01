@@ -70,3 +70,19 @@ frame map and a mirrored host transform are the host's job (the importer swaps t
 one of the two reflects),
 and a mirrored `localToWorld` reaches Jolt as a negative scale on a scaled shape, which Jolt accepts for meshes and hulls (not
 tested here).
+
+## G-03 — Do not print the height-field count when it is zero
+
+**Tag site:** `JoltStaticWorldBuilder.cpp`, at the end of `JoltStaticWorldBuilder::build`, on the `if` that
+formats ` heightfield=N` into the summary line's per-type list.
+
+**The prohibition.** Do not drop the condition so that every summary line prints `heightfield=0`, and do
+not move the height-field count to another place in the line.
+
+**The consequence.** A host that never emits a height field (Unreal's importer emits none) would log a
+summary line that differs from the one it logged before height fields existed, so logs of the two builds
+would no longer compare equal line by line. Pinned by
+`JoltHeightField.TheReportCountsHeightFieldsAndTheSummaryNamesThemOnlyWhenPresent`, whose second section
+requires the old line and no `heightfield` in it.
+
+**What breaks if it moves.** Nothing else reads the buffer: the tag stays on the condition that fills it.

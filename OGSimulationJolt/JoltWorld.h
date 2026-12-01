@@ -156,6 +156,12 @@ public:
 	[[nodiscard]] OGSIMULATIONJOLT_API JPH::ObjectLayer templateLayer(uint32_t templateIndex) const;
 
 	[[nodiscard]] OGSIMULATIONJOLT_API JPH::BodyID createStaticBody(const JPH::BodyCreationSettings& settings);
+	[[nodiscard]] OGSIMULATIONJOLT_API uint32_t reserveStaticBodyIds(uint32_t count);
+	[[nodiscard]] OGSIMULATIONJOLT_API bool createReservedStaticBody(JPH::BodyID id, const JPH::BodyCreationSettings& settings);
+	OGSIMULATIONJOLT_API void destroyReservedStaticBodies(uint32_t firstIndex, uint32_t count);
+	[[nodiscard]] OGSIMULATIONJOLT_API bool heldStateHasContactWith(uint32_t firstIndex, uint32_t count) const;
+	[[nodiscard]] uint32_t reservedStaticFirst() const { return m_reservedStaticFirst; }
+	[[nodiscard]] uint32_t reservedStaticCount() const { return m_reservedStaticCount; }
 
 	[[nodiscard]] OGSIMULATIONJOLT_API uint64_t liveStateHash() const;
 	[[nodiscard]] uint64_t physicsStepCount() const
@@ -189,9 +195,18 @@ private:
 		std::optional<double> lastLineSeconds;
 	};
 
+	struct ReservedContactsOfSlot
+	{
+		const JoltStateSlot* slot = nullptr;
+		SimTick tick = 0;
+		std::vector<uint32_t> bodyIndices;
+	};
+
 	void buildSlotBodies(const JoltWorldConfig& config);
 	void applyBodySlotOccupancyToSlots(const BodySlotOccupancy& occupancy, bool forceEverySlot);
 	void saveInto(JoltStateSlot& slot, SimTick tick);
+	void recordReservedContacts(const JoltStateSlot& slot, SimTick tick, const std::vector<uint32_t>& bodyIndices);
+	[[nodiscard]] bool isReservedStatic(uint32_t bodyIndex) const;
 	[[nodiscard]] bool liveBodySetMatches(const JoltStateSlot& slot);
 	[[nodiscard]] bool restoreSlot(const JoltStateSlot& slot, RestoreUndo undo, const char* caller);
 	[[nodiscard]] bool restoreBytes(const JoltStateSlot& slot);
@@ -213,6 +228,11 @@ private:
 	BodySlotOccupancy m_appliedBodySlotOccupancy;
 	JPH::BodyIDVector m_liveBodies;
 	uint32_t m_nextStaticBodyIndex = 0;
+	uint32_t m_reservedStaticFirst = 0;
+	uint32_t m_reservedStaticCount = 0;
+	std::vector<uint32_t> m_savedReservedContacts;
+	std::vector<uint32_t> m_scratchReservedContacts;
+	std::vector<ReservedContactsOfSlot> m_heldReservedContacts;
 	uint64_t m_physicsStepCount = 0;
 	JoltWorldAfterStepFn m_afterStep = nullptr;
 	void* m_afterStepContext = nullptr;

@@ -44,6 +44,7 @@
 #include "OGSimulation/SimulationTimeContext.h"
 #include "OGSimulation/StaticGeometry.h"
 #include "OGSimulation/StepHooks.h"
+#include "OGTickDriver/StreamedStaticSlots.h"
 #include "OGTickDriver/TickDriverLog.h"
 #include "OGTickDriver/TickDriverThreadContext.h"
 #include "OGTickDriver/TickSlotTable.h"
@@ -101,6 +102,7 @@ struct JoltTickWorldHostConfig
 	bool contactCounts = false;
 	uint32_t mappedCategories = 0u;
 	JoltRuntime::LogFn log = nullptr;
+	StreamedStaticConfig streamed;
 };
 
 struct JoltTickStatics
@@ -142,6 +144,28 @@ inline constexpr size_t   kReservedContactIdsChars  = 512u;
 [[nodiscard]] OGSIMULATIONJOLT_API uint32_t boundBodyCount(const JoltWorld& world, const JoltBodyBindTable& bindTable);
 OGSIMULATIONJOLT_API void prepareShadowStateSlot(JoltStateSlot& state, size_t bodyCapacity);
 OGSIMULATIONJOLT_API void copySavedState(const JoltStateSlot& saved, JoltStateSlot& target);
+OGSIMULATIONJOLT_API void addStreamedStatics(JoltWorldConfig& config, const StreamedStaticConfig& streamed, size_t startStaticShapes);
+[[nodiscard]] OGSIMULATIONJOLT_API StreamedStaticCreateResult buildStreamedBatch(JoltWorld& world, JoltRuntime::LogFn log,
+	uint32_t firstBody, uint32_t count, const StaticWorldDescription& batch);
+
+struct StreamedBackend
+{
+	JoltWorld& world;
+	JoltRuntime::LogFn log = nullptr;
+
+	StreamedStaticCreateResult createStreamedBodies(uint32_t firstBody, uint32_t count, const StaticWorldDescription& batch)
+	{
+		return buildStreamedBatch(world, log, firstBody, count, batch);
+	}
+
+	void destroyStreamedBodies(uint32_t firstBody, uint32_t count) { world.destroyReservedStaticBodies(firstBody, count); }
+
+	bool holdsContactWith(uint32_t firstBody, uint32_t count) const { return world.heldStateHasContactWith(firstBody, count); }
+};
+
+static_assert(StreamedStaticBackend<StreamedBackend>,
+	"joltTickWorldHost::StreamedBackend must model og-tickdriver's StreamedStaticBackend: Jolt provides only the create with "
+	"ids, the destroy and the held-contact query; StreamedStaticSlots does the rest");
 
 template <typename Composite>
 struct declarationCountOf;
@@ -251,10 +275,12 @@ public:
 		, m_line(lineAllocator)
 		, m_contactLine(lineAllocator)
 		, m_contactIds(lineAllocator)
+		, m_streamLine(lineAllocator)
 	{
 		m_line.reserve(joltTickWorldHost::kReservedLineChars);
 		m_contactLine.reserve(joltTickWorldHost::kReservedLineChars);
 		m_contactIds.reserve(joltTickWorldHost::kReservedContactIdsChars);
+		m_streamLine.reserve(joltTickWorldHost::kReservedLineChars);
 	}
 
 	JoltTickWorldHost(const JoltTickWorldHost&) = delete;
@@ -289,6 +315,11 @@ public:
 
 		JoltWorldConfig worldConfig = joltTickWorldHost::stepWorldConfigOf(m_worlds.slotTemplate, queryableStatics,
 			physicsOnlyStatics, config.isAuthority ? 0u : config.clientRingDepthTicks, config.gravity);
+		OG_CHECK(config.streamed.slots == 0u || config.streamed.bodiesPerSlot > 0u,
+			"JoltTickWorldHost::build: streamed slots reserve at least one body id each (JoltTickWorldHostConfig::streamed)");
+		if (config.streamed.slots > 0u)
+			joltTickWorldHost::addStreamedStatics(worldConfig, config.streamed,
+				queryableStatics.shapes.size() + physicsOnlyStatics.shapes.size());
 		worldConfig.accessCheck = m_threadContext.entryCheck();
 
 		std::vector<JPH::BodyID> stepStaticBodies;
@@ -306,6 +337,9 @@ public:
 
 			const JoltTickStaticBodies statics =
 				joltTickWorldHost::buildStatics(*m_worlds.stepWorld, queryableStatics, physicsOnlyStatics, config.log);
+			if (config.streamed.slots > 0u)
+				m_streamSlots_Step.configure(config.streamed,
+					m_worlds.stepWorld->reserveStaticBodyIds(config.streamed.slots * config.streamed.bodiesPerSlot));
 
 			OG_CHECK(m_threadContext.isOwnerThreadForRole() && m_threadContext.stepWorldPredicate() != nullptr,
 				"JoltTickWorldHost::build: the thread context must be configured before the session's adapters are emplaced, so "
@@ -327,6 +361,11 @@ public:
 					static_cast<int32_t>(queryableStatics.shapes.size()), static_cast<int32_t>(physicsOnlyStatics.shapes.size()),
 					static_cast<int32_t>(statics.queryable.size()),
 					static_cast<int32_t>(statics.physicsOnly.size())));
+			if (m_streamSlots_Step.enabled() && m_engine.logEnabled(HostLogLevel::Warning))
+				m_engine.log(HostLogLevel::Warning, formatHostLine(m_line,
+					"[SimHost.Stream] reserved slots=%u bodiesPerSlot=%u firstBody=%u layerKeys=%u maxBodies=%u",
+					m_streamSlots_Step.slotCount(), m_streamSlots_Step.bodiesPerSlot(), m_streamSlots_Step.firstBody(),
+					static_cast<uint32_t>(config.streamed.layerKeys.size()), worldConfig.maxBodies));
 		}
 
 		m_bodyAdapter   = &bodyAdapter;
@@ -334,7 +373,7 @@ public:
 		m_queryAdapter  = &queryAdapter;
 
 		if (buildsShadowWorld)
-			buildShadowWorld(worldConfig, queryableStatics, physicsOnlyStatics, stepStaticBodies);
+			buildShadowWorld(worldConfig, queryableStatics, physicsOnlyStatics, stepStaticBodies, config.streamed);
 
 		const bool stepListener   = m_worlds.stepWorld->physics().GetContactListener() != nullptr;
 		const bool shadowListener = m_worlds.shadowWorld.has_value() && m_worlds.shadowWorld->physics().GetContactListener() != nullptr;
@@ -503,6 +542,36 @@ public:
 
 	WorldLock lockForStep() { return WorldLock(m_worldLock, m_threadContext); }
 
+	void queueStreamedBatch(uint32_t slot, const StaticWorldDescription& batch, const std::vector<uint8_t>& physicsOnlyShapes = {})
+	{
+		queueStreamed(StreamedStaticSlots::batchChange(slot, batch, physicsOnlyShapes));
+	}
+
+	void queueStreamedRemove(uint32_t slot) { queueStreamed(StreamedStaticSlots::removeChange(slot)); }
+
+	void applyStreamedStatics_Step()
+	{
+		if (m_streamQueue.sizeApprox() == 0u)
+			return;
+		OG_CHECK(m_threadContext.isStepRunningOnThisThread(),
+			"JoltTickWorldHost::applyStreamedStatics_Step: streamed changes are applied inside a step of this host, under the "
+			"world lock, before the step's restore and integration");
+		joltTickWorldHost::StreamedBackend backend{ *m_worlds.stepWorld, m_log };
+		m_streamSlots_Step.applyQueued(m_streamQueue, backend, m_worlds.shadowWorld.has_value() ? &m_streamFollow : nullptr,
+			[this](const StreamedStaticResult& result) { logStreamed_Step(result); });
+	}
+
+	void followStreamed_GameThread()
+	{
+		if (!m_worlds.shadowWorld.has_value() || m_streamFollow.sizeApprox() == 0u)
+			return;
+		OG_CHECK(m_threadContext.isOwnerThreadForRole(),
+			"JoltTickWorldHost::followStreamed_GameThread: the shadow world follows the step's streamed changes on the frame "
+			"thread, which owns the shadow world");
+		joltTickWorldHost::StreamedBackend shadowBackend{ *m_worlds.shadowWorld, m_log };
+		m_streamSlotsShadow.followQueued(m_streamFollow, shadowBackend);
+	}
+
 	void afterTick_Step(const TickOutcome& outcome)
 	{
 		if (!m_worlds.shadowWorld.has_value() || !stepAllocatesFrontierSlot(outcome.kind))
@@ -541,6 +610,7 @@ public:
 	{
 		if (!m_worlds.shadowWorld.has_value())
 			return;
+		followStreamed_GameThread();
 
 		ShadowWindow& window = m_shadowWindow;
 		++window.frames;
@@ -654,6 +724,8 @@ public:
 			return m_host.m_worlds.shadowBodyAdapter ? &*m_host.m_worlds.shadowBodyAdapter : nullptr;
 		}
 		const std::vector<SlotBodyTemplate>& slotTemplate() const { return m_host.m_worlds.slotTemplate; }
+		const StreamedStaticSlots& streamedSlots() const { return m_host.m_streamSlots_Step; }
+		const StreamedStaticSlots& shadowStreamedSlots() const { return m_host.m_streamSlotsShadow; }
 
 	private:
 		const JoltTickWorldHost& m_host;
@@ -684,7 +756,8 @@ private:
 	};
 
 	void buildShadowWorld(const JoltWorldConfig& stepConfig, const StaticWorldDescription& queryableStatics,
-		const StaticWorldDescription& physicsOnlyStatics, const std::vector<JPH::BodyID>& stepStaticBodies)
+		const StaticWorldDescription& physicsOnlyStatics, const std::vector<JPH::BodyID>& stepStaticBodies,
+		const StreamedStaticConfig& streamed)
 	{
 		OG_CHECK(m_worlds.stepWorld->ring().slotBytes() == JoltWorldConfig{}.ringSlotBytes,
 			"JoltTickWorldHost::buildShadowWorld: the step world's ring slots must hold JoltWorldConfig's default ringSlotBytes, "
@@ -708,6 +781,14 @@ private:
 			m_mappedCategories,
 			m_threadContext.shadowPredicate() });
 		m_worlds.shadowQuery->excludeStaticBodiesFromQueries(statics.physicsOnly);
+		if (streamed.slots > 0u)
+		{
+			m_streamSlotsShadow.configure(streamed,
+				m_worlds.shadowWorld->reserveStaticBodyIds(streamed.slots * streamed.bodiesPerSlot));
+			OG_CHECK(m_streamSlotsShadow.firstBody() == m_streamSlots_Step.firstBody(),
+				"JoltTickWorldHost::buildShadowWorld: the shadow world reserves the step world's streamed body ids, so a mirrored "
+				"batch has the same ids and static keys in both worlds");
+		}
 
 		const std::vector<JPH::BodyID> shadowStaticBodies = statics.all();
 
@@ -844,6 +925,31 @@ private:
 		}
 	}
 
+	void queueStreamed(StreamedStaticChange&& change)
+	{
+		OG_CHECK(m_threadContext.isOwnerThreadForRole(),
+			"JoltTickWorldHost::queueStreamedBatch/queueStreamedRemove: the doors are the owner thread's: the frame thread in "
+			"Inline and FrameBounded, the runner in FreeRunning. The queue to the step is single-producer");
+		StreamedStaticSlots::queueChange(m_streamQueue, std::move(change));
+	}
+
+	void logStreamed_Step(const StreamedStaticResult& result)
+	{
+		if (!m_engine.logEnabled(HostLogLevel::Warning))
+			return;
+		const bool refused = isStreamedStaticRefusal(result.outcome);
+		const char* const op = refused ? "refused" : result.op == StreamedStaticOp::Add ? "add" : "remove";
+		const uint32_t tick = m_integratedTick != nullptr ? m_integratedTick(m_tickSource) : 0u;
+		if (refused)
+			m_engine.log(HostLogLevel::Warning, formatHostLine(m_streamLine,
+				"[SimHost.Stream] slot=%u key=0x%016llx op=%s tick=%u bodies=%u reason=%s", result.slot,
+				static_cast<unsigned long long>(result.key), op, tick, result.bodies, streamedStaticOutcomeName(result.outcome)));
+		else
+			m_engine.log(HostLogLevel::Warning, formatHostLine(m_streamLine,
+				"[SimHost.Stream] slot=%u key=0x%016llx op=%s tick=%u bodies=%u", result.slot,
+				static_cast<unsigned long long>(result.key), op, tick, result.bodies));
+	}
+
 	static void onStepWorldStepped_Step(void* host)
 	{
 		static_cast<JoltTickWorldHost*>(host)->recordContactStep_Step();
@@ -934,7 +1040,18 @@ private:
 	std::vector<ContactStep>                        m_contactSteps_Step;
 	Line                                            m_contactLine;
 	Line                                            m_contactIds;
+
+	StreamedStaticQueue                             m_streamQueue;
+	StreamedStaticFollowQueue                       m_streamFollow;
+	StreamedStaticSlots                             m_streamSlots_Step;
+	StreamedStaticSlots                             m_streamSlotsShadow;
+	Line                                            m_streamLine;
 };
+
+static_assert(TickDriverStreamingWorldHost<JoltTickWorldHost<tickBackendWorldHost::SimulatableArchetype, std::mutex,
+		joltTickHostEngineSelfCheck::Conforming>>,
+	"JoltTickWorldHost must model og-tickdriver's TickDriverStreamingWorldHost, so TickDriverStepHooks::beforeTick applies its "
+	"queued streamed changes before every step");
 
 static_assert(TickBackendWorldHost<JoltTickWorldHost<tickBackendWorldHost::SimulatableArchetype, std::mutex,
 		joltTickHostEngineSelfCheck::Conforming>, tickBackendWorldHost::SimulatableArchetype>,

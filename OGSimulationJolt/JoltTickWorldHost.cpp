@@ -105,4 +105,23 @@ void copySavedState(const JoltStateSlot& saved, JoltStateSlot& target)
 	target.tick      = saved.tick;
 	target.valid     = saved.valid;
 }
+
+void addStreamedStatics(JoltWorldConfig& config, const StreamedStaticConfig& streamed, size_t startStaticShapes)
+{
+	for (const StreamedStaticLayerKey& key : streamed.layerKeys)
+		config.staticLayers.push_back(JoltLayerKey{ JoltBroadPhaseClass::Static, key.categories.bits, key.blockingCategories.bits });
+	const size_t slotBodies = static_cast<size_t>(config.simulatableSlots) * config.slotTemplate.size();
+	const size_t bodies = 1u + slotBodies + startStaticShapes + static_cast<size_t>(streamed.slots) * streamed.bodiesPerSlot;
+	config.maxBodies = std::max(config.maxBodies, static_cast<uint32_t>(bodies));
+}
+
+StreamedStaticCreateResult buildStreamedBatch(JoltWorld& world, JoltRuntime::LogFn log, uint32_t firstBody, uint32_t count,
+	const StaticWorldDescription& batch)
+{
+	JoltStaticWorldBuilderOptions options;
+	options.reservedBodyIds = JoltReservedBodyIds{ firstBody, count };
+	JoltStaticWorldBuilder builder(world, log, options);
+	builder.build(batch);
+	return StreamedStaticCreateResult{ builder.stats().bodiesNeeded, static_cast<uint32_t>(builder.stats().bodies.size()) };
+}
 } // namespace joltTickWorldHost

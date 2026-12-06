@@ -115,9 +115,13 @@ namespace
 	class SaveFilter final : public JPH::StateRecorderFilter
 	{
 	public:
-		SaveFilter(const JPH::BodyLockInterface& bodies, std::vector<JPH::BodyID>& savedBodies)
+		SaveFilter(const JPH::BodyLockInterface& bodies, std::vector<JPH::BodyID>& savedBodies,
+			std::vector<uint32_t>* reservedContacts, uint32_t reservedFirst, uint32_t reservedCount)
 			: m_bodies(bodies)
 			, m_savedBodies(savedBodies)
+			, m_reservedContacts(reservedContacts)
+			, m_reservedFirst(reservedFirst)
+			, m_reservedCount(reservedCount)
 		{
 		}
 
@@ -133,7 +137,13 @@ namespace
 
 		bool ShouldSaveContact(const JPH::BodyID& first, const JPH::BodyID& second) const override
 		{
-			return isNonStatic(first) || isNonStatic(second);
+			const bool saved = isNonStatic(first) || isNonStatic(second);
+			if (saved && m_reservedContacts != nullptr)
+			{
+				noteReserved(first);
+				noteReserved(second);
+			}
+			return saved;
 		}
 
 	private:
@@ -143,8 +153,20 @@ namespace
 			return body != nullptr && !body->IsStatic();
 		}
 
+		void noteReserved(const JPH::BodyID& id) const
+		{
+			const uint32_t index = id.GetIndex();
+			if (index >= m_reservedFirst && index - m_reservedFirst < m_reservedCount)
+			{
+				m_reservedContacts->push_back(index);
+			}
+		}
+
 		const JPH::BodyLockInterface& m_bodies;
 		std::vector<JPH::BodyID>& m_savedBodies;
+		std::vector<uint32_t>* m_reservedContacts = nullptr;
+		uint32_t m_reservedFirst = 0;
+		uint32_t m_reservedCount = 0;
 	};
 
 	class StateHash
@@ -298,6 +320,110 @@ JPH::BodyID JoltWorld::createStaticBody(const JPH::BodyCreationSettings& setting
 	return id;
 }
 
+uint32_t JoltWorld::reserveStaticBodyIds(uint32_t count)
+{
+	OG_CHECK(callerMayAccess(), "JoltWorld::reserveStaticBodyIds: called off the world's owning thread, outside a step and the world lock. "
+		"Was og-simulationscheduler-withjolt task 39's RW2 m4");
+	OG_CHECK(m_reservedStaticCount == 0u && count > 0u,
+		"JoltWorld::reserveStaticBodyIds: a world reserves one non-empty range of static body ids, once, after its start statics");
+	OG_CHECK(m_nextStaticBodyIndex + count <= m_physics.GetMaxBodies(),
+		"JoltWorld::reserveStaticBodyIds: the reserved range ends beyond JoltWorldConfig::maxBodies");
+	m_reservedStaticFirst = m_nextStaticBodyIndex;
+	m_reservedStaticCount = count;
+	m_nextStaticBodyIndex += count;
+	return m_reservedStaticFirst;
+}
+
+bool JoltWorld::isReservedStatic(uint32_t bodyIndex) const
+{
+	return bodyIndex >= m_reservedStaticFirst && bodyIndex - m_reservedStaticFirst < m_reservedStaticCount;
+}
+
+bool JoltWorld::createReservedStaticBody(JPH::BodyID id, const JPH::BodyCreationSettings& settings)
+{
+	OG_CHECK(callerMayAccess(), "JoltWorld::createReservedStaticBody: called off the world's owning thread, outside a step and the world lock. "
+		"Was og-simulationscheduler-withjolt task 39's RW2 m4");
+	OG_CHECK(isReservedStatic(id.GetIndex()), "JoltWorld::createReservedStaticBody - the id is outside the reserved static range");
+	OG_CHECK(settings.mMotionType == JPH::EMotionType::Static, "JoltWorld::createReservedStaticBody - the settings are not static");
+	OG_CHECK(m_layers.keyOf(settings.mObjectLayer).broadPhaseClass == JoltBroadPhaseClass::Static,
+		"JoltWorld::createReservedStaticBody - the object layer is not a STATIC-class layer of this world's table");
+	if (!isReservedStatic(id.GetIndex()))
+	{
+		return false;
+	}
+	JPH::Body* created = bodies().CreateBodyWithID(id, settings);
+	OG_CHECK(created != nullptr, "JoltWorld::createReservedStaticBody - CreateBodyWithID failed (the id is taken)");
+	return created != nullptr;
+}
+
+void JoltWorld::destroyReservedStaticBodies(uint32_t firstIndex, uint32_t count)
+{
+	OG_CHECK(callerMayAccess(), "JoltWorld::destroyReservedStaticBodies: called off the world's owning thread, outside a step and the world lock. "
+		"Was og-simulationscheduler-withjolt task 39's RW2 m4");
+	OG_CHECK(count == 0u || (isReservedStatic(firstIndex) && isReservedStatic(firstIndex + count - 1u)),
+		"JoltWorld::destroyReservedStaticBodies - the range leaves the reserved static range");
+	JPH::BodyInterface& bodyInterface = bodies();
+	const JPH::BodyLockInterface& lockInterface = m_physics.GetBodyLockInterfaceNoLock();
+	JPH::BodyIDVector added;
+	JPH::BodyIDVector existing;
+	for (uint32_t index = firstIndex; index < firstIndex + count; ++index)
+	{
+		const JPH::BodyID id(index);
+		if (!isReservedStatic(index) || lockInterface.TryGetBody(id) == nullptr)
+		{
+			continue;
+		}
+		existing.push_back(id);
+		if (bodyInterface.IsAdded(id))
+		{
+			added.push_back(id);
+		}
+	}
+	if (!added.empty())
+	{
+		bodyInterface.RemoveBodies(added.data(), static_cast<int>(added.size()));
+	}
+	if (!existing.empty())
+	{
+		bodyInterface.DestroyBodies(existing.data(), static_cast<int>(existing.size()));
+	}
+}
+
+bool JoltWorld::heldStateHasContactWith(uint32_t firstIndex, uint32_t count) const
+{
+	OG_CHECK(callerMayAccess(), "JoltWorld::heldStateHasContactWith: called off the world's owning thread, outside a step and the world lock. "
+		"Was og-simulationscheduler-withjolt task 39's RW2 m4");
+	for (const ReservedContactsOfSlot& entry : m_heldReservedContacts)
+	{
+		if (m_ring.find(entry.tick) != entry.slot)
+		{
+			continue;
+		}
+		for (const uint32_t index : entry.bodyIndices)
+		{
+			if (index >= firstIndex && index - firstIndex < count)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void JoltWorld::recordReservedContacts(const JoltStateSlot& slot, SimTick tick, const std::vector<uint32_t>& bodyIndices)
+{
+	for (ReservedContactsOfSlot& entry : m_heldReservedContacts)
+	{
+		if (entry.slot == &slot)
+		{
+			entry.tick = tick;
+			entry.bodyIndices = bodyIndices;
+			return;
+		}
+	}
+	m_heldReservedContacts.push_back(ReservedContactsOfSlot{ &slot, tick, bodyIndices });
+}
+
 void JoltWorld::step(float dt)
 {
 	OG_CHECK(callerMayAccess(), "JoltWorld::step: called off the world's owning thread, outside a step and the world lock. Was og-simulationscheduler-withjolt task 39's RW2 m4");
@@ -370,12 +496,20 @@ void JoltWorld::saveTick(SimTick tick)
 	}
 	saveInto(*slot, tick);
 	m_lastSavedTick = tick;
+	if (m_reservedStaticCount > 0u)
+	{
+		recordReservedContacts(*slot, tick, m_savedReservedContacts);
+	}
 }
 
 void JoltWorld::saveScratch()
 {
 	OG_CHECK(callerMayAccess(), "JoltWorld::saveScratch: called off the world's owning thread, outside a step and the world lock. Was og-simulationscheduler-withjolt task 39's RW2 m4");
 	saveInto(m_ring.scratch(), 0u);
+	if (m_reservedStaticCount > 0u)
+	{
+		m_scratchReservedContacts = m_savedReservedContacts;
+	}
 }
 
 void JoltWorld::commitScratch(SimTick tick)
@@ -383,13 +517,22 @@ void JoltWorld::commitScratch(SimTick tick)
 	OG_CHECK(callerMayAccess(), "JoltWorld::commitScratch: called off the world's owning thread, outside a step and the world lock. Was og-simulationscheduler-withjolt task 39's RW2 m4");
 	m_ring.commit(m_ring.scratch(), tick);
 	m_lastSavedTick = tick;
+	if (m_reservedStaticCount > 0u)
+	{
+		if (const JoltStateSlot* committed = m_ring.find(tick))
+		{
+			recordReservedContacts(*committed, tick, m_scratchReservedContacts);
+		}
+	}
 }
 
 void JoltWorld::saveInto(JoltStateSlot& slot, SimTick tick)
 {
 	slot.valid = false;
 	slot.bodyIds.clear();
-	SaveFilter filter(m_physics.GetBodyLockInterfaceNoLock(), slot.bodyIds);
+	m_savedReservedContacts.clear();
+	SaveFilter filter(m_physics.GetBodyLockInterfaceNoLock(), slot.bodyIds,
+		m_reservedStaticCount > 0u ? &m_savedReservedContacts : nullptr, m_reservedStaticFirst, m_reservedStaticCount);
 	m_recorder.beginWrite(slot.bytes.data(), slot.bytes.size());
 	m_physics.SaveState(m_recorder, JPH::EStateRecorderState::All, &filter);
 	if (m_recorder.IsFailed())
